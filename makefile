@@ -22,15 +22,12 @@ SOURCES  := main.cpp \
 OBJECTS  := $(SOURCES:.cpp=.o)
 TARGET   := ttlcd
 
-# Version handling
+# Version handling — RCB clock stamp at configuration/build time
 VERSION_FILE       := src/Version.hpp
-VERSION_MAJOR      := 1
-VERSION_MINOR      := 0
-VERSION_PATCH_FILE := .build_patch
-
-CURRENT_PATCH := $(shell if [ -f $(VERSION_PATCH_FILE) ]; then cat $(VERSION_PATCH_FILE); else echo 0; fi)
-NEXT_PATCH    := $(shell echo $$(($(CURRENT_PATCH) + 1)))
-VERSION       := $(VERSION_MAJOR).$(VERSION_MINOR).$(NEXT_PATCH)
+# Display: yyyy.MM.dd.HHmmss  Code: (year-2020)*1e8 + MM*1e6 + dd*1e4 + HH*100 + mm
+VERSION_NAME       := $(shell date '+%Y.%m.%d.%H%M%S')
+VERSION_CODE       := $(shell date '+%Y %m %d %H %M' | awk '{printf "%d", ($$1-2020)*1e8 + $$2*1e6 + $$3*1e4 + $$4*100 + $$5}')
+VERSION            := $(VERSION_NAME)
 
 # Packaging output dirs
 PKG_DEB_DIR  := packaging/debian
@@ -71,25 +68,22 @@ OTHER_OBJECTS := $(filter-out main.o,$(OBJECTS))
 # Version header (auto-increments patch on each successful link)
 # =============================================================================
 increment-version:
-	@PATCH=$$(($$(cat $(VERSION_PATCH_FILE) 2>/dev/null || echo 0) + 1)); \
-	echo "Generating $(VERSION_FILE) (v$(VERSION_MAJOR).$(VERSION_MINOR).$$PATCH)"; \
-	echo $$PATCH > $(VERSION_PATCH_FILE); \
+	@echo "Generating $(VERSION_FILE) ($(VERSION_NAME) / $(VERSION_CODE))"; \
 	echo '#pragma once' > $(VERSION_FILE); \
 	echo '' >> $(VERSION_FILE); \
 	echo '#include <string>' >> $(VERSION_FILE); \
 	echo '' >> $(VERSION_FILE); \
 	echo 'namespace Version {' >> $(VERSION_FILE); \
+	echo '    constexpr const char* VERSION_NAME = "$(VERSION_NAME)";' >> $(VERSION_FILE); \
+	echo '    constexpr int VERSION_CODE = $(VERSION_CODE);' >> $(VERSION_FILE); \
 	echo '    constexpr const char* BUILD_DATE = "$(shell date '+%B %d, %Y')";' >> $(VERSION_FILE); \
-	echo '    constexpr int MAJOR = $(VERSION_MAJOR);' >> $(VERSION_FILE); \
-	echo '    constexpr int MINOR = $(VERSION_MINOR);' >> $(VERSION_FILE); \
-	echo "    constexpr int PATCH = $$PATCH;" >> $(VERSION_FILE); \
 	echo '' >> $(VERSION_FILE); \
 	echo '    inline std::string get_version() {' >> $(VERSION_FILE); \
-	echo '        return std::to_string(MAJOR) + "." + std::to_string(MINOR) + "." + std::to_string(PATCH);' >> $(VERSION_FILE); \
+	echo '        return VERSION_NAME;' >> $(VERSION_FILE); \
 	echo '    }' >> $(VERSION_FILE); \
 	echo '' >> $(VERSION_FILE); \
 	echo '    inline std::string get_full_info() {' >> $(VERSION_FILE); \
-	echo '        return "ttlcd-cpp v" + get_version() + " (built " + BUILD_DATE + ")";' >> $(VERSION_FILE); \
+	echo '        return std::string("ttlcd-cpp v") + VERSION_NAME + " (built " + BUILD_DATE + ")";' >> $(VERSION_FILE); \
 	echo '    }' >> $(VERSION_FILE); \
 	echo '}' >> $(VERSION_FILE)
 
@@ -103,8 +97,11 @@ $(TARGET): $(OTHER_OBJECTS)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c main.cpp -o main.o
 	$(CXX) $(CXXFLAGS) main.o $(OTHER_OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
 
+# -MMD/-MP: rebuild when headers change (avoids ABI crashes from stale .o files)
 %.o: %.cpp
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(OBJECTS:.o=.d)
 
 # =============================================================================
 # Debian control
@@ -330,7 +327,7 @@ $(WORKFLOW): | $(GH_WORKFLOW)
 # Debian package (binary + systemd service + udev rule + default config)
 # =============================================================================
 DEB_STAGING := pkg
-DEB_VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(shell cat $(VERSION_PATCH_FILE) 2>/dev/null || echo 0)
+DEB_VERSION := $(VERSION_NAME)
 DEB_FILE    ?= ttlcd-v$(DEB_VERSION)-amd64.deb
 
 deb: $(TARGET) $(CONTROL)
@@ -371,7 +368,7 @@ $(PKG_DEB_DIR) $(PKG_RPM_DIR) $(PKG_ARCH_DIR) $(GH_WORKFLOW):
 # Clean
 # =============================================================================
 clean:
-	$(RM) $(OBJECTS) $(SOURCES:.cpp=.d) $(TARGET) $(VERSION_FILE) $(VERSION_PATCH_FILE)
+	$(RM) $(OBJECTS) $(SOURCES:.cpp=.d) $(TARGET) $(VERSION_FILE)
 
 clean-packaging:
 	$(RM) $(CONTROL) $(SPEC) $(PKGBUILD) $(CMAKE) $(WORKFLOW)

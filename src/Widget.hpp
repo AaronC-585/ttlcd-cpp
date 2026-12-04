@@ -6,6 +6,11 @@
 #include <string>
 #include <limits>
 #include <chrono>
+#include <vector>
+#include <mutex>
+#include <thread>
+#include <atomic>
+#include <condition_variable>
 
 using json = nlohmann::json;
 
@@ -20,6 +25,8 @@ protected:
     int x_ = 0, y_ = 0;
     int font_size_ = 14;
     cv::Scalar font_color_ = cv::Scalar(255, 255, 255);
+    // Optional per-line colors for multiline widgets; empty = use font_color_ for every line.
+    std::vector<cv::Scalar> line_colors_;
     std::string value_;
 
     WidgetType type_ = WidgetType::Text;
@@ -32,13 +39,33 @@ protected:
     cv::Scalar bar_outline_ = cv::Scalar(0, 0, 255);
 
     std::string displayed_value_;
+    cv::Scalar displayed_font_color_ = cv::Scalar(255, 255, 255);
+    std::vector<cv::Scalar> displayed_line_colors_;
     bool drawn_once_ = false;
+
+    // Per-widget tick cadence (worker sleeps this long between ticks).
+    std::chrono::seconds interval_{1};
+
+    // Protects value_/colors/displayed_* (and subclass sensor caches used by draw).
+    mutable std::mutex state_mutex_;
+
+    // Caller must already hold state_mutex_.
+    void mark_drawn_unlocked();
 
 public:
     Widget(const json& config);
-    virtual ~Widget() = default;
+    virtual ~Widget();
+
     virtual void tick() = 0;
     virtual void draw(cv::Mat& image, Layout* layout = nullptr);
+
+    // Static widgets (text/line) skip a dedicated worker.
+    virtual bool wants_worker() const { return true; }
+
+    void start_worker();
+    void stop_worker();
+    // One locked tick from the layout/render path (warmup / optional sync refresh).
+    void tick_synchronized();
 
     bool needs_redraw() const;
     void mark_drawn();
@@ -60,6 +87,12 @@ public:
 
 private:
     cv::Rect dirty_rect_for(Layout* layout, const std::string& text) const;
+    void worker_loop();
+
+    std::thread worker_;
+    std::atomic<bool> worker_running_{false};
+    std::mutex worker_wait_mutex_;
+    std::condition_variable worker_cv_;
 };
 
 class DateWidget : public Widget {
@@ -77,7 +110,6 @@ public:
 class LoadAverageWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
 public:
     LoadAverageWidget(const json& c);
     void tick() override;
@@ -94,7 +126,6 @@ private:
     bool initialized_ = false;
     bool show_percent_ = false;
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
     CpuTimes read_cpu_times();
 public:
     CpuUtilizationWidget(const json& c);
@@ -105,7 +136,6 @@ class RamUtilizationBarWidget : public Widget {
 private:
     bool show_percent_ = false;
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
 public:
     RamUtilizationBarWidget(const json& c);
     void tick() override;
@@ -116,7 +146,6 @@ private:
     struct NetStats { uint64_t rx = 0, tx = 0; };
     NetStats prev_;
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
     bool initialized_ = false;
     NetStats read_net_stats();
 public:
@@ -128,7 +157,6 @@ class DynamicTextWidget : public Widget {
 private:
     std::string format_string_;
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
 
     std::string get_dynamic_value();
     std::string get_current_time();
@@ -142,6 +170,7 @@ private:
 public:
     TextWidget(const json& c);
     void tick() override;  // No update needed for static text
+    bool wants_worker() const override { return false; }
 };
 
 class LineWidget : public Widget {
@@ -155,14 +184,14 @@ private:
 public:
     LineWidget(const json& c);
     void tick() override;
-    void draw(cv::Mat& image, Layout* layout = nullptr);
+    void draw(cv::Mat& image, Layout* layout = nullptr) override;
+    bool wants_worker() const override { return false; }
 };
 
 // Temperature Sensors
 class CpuTempWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     std::string sensor_path_;
     double read_temperature();
 public:
@@ -173,7 +202,6 @@ public:
 class GpuTempWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     std::string gpu_type_;  // "nvidia" or "amd"
     double read_nvidia_temp();
     double read_amd_temp();
@@ -186,7 +214,6 @@ public:
 class DiskUsageWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{5};
     std::string mount_point_;
     struct DiskStats {
         uint64_t total = 0;
@@ -203,7 +230,6 @@ public:
 class DiskIOWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
     std::string device_;
     bool initialized_ = false;
     struct IOStats {
@@ -228,7 +254,6 @@ private:
     std::vector<CoreTimes> prev_cores_;
     bool initialized_ = false;
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
     int core_id_;  // -1 for all cores, or specific core number
     std::vector<CoreTimes> read_core_times();
 public:
@@ -240,7 +265,6 @@ public:
 class CpuFreqWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
     int core_id_;  // -1 for average, or specific core
     double read_cpu_freq();
 public:
@@ -252,7 +276,6 @@ public:
 class MemoryDetailsWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     std::string display_mode_;  // "total", "used", "free", "available", "cached", "swap"
     struct MemInfo {
         uint64_t total = 0;
@@ -273,7 +296,6 @@ public:
 class SwapUsageWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
 public:
     SwapUsageWidget(const json& c);
     void tick() override;
@@ -283,7 +305,6 @@ public:
 class ProcessCountWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     int count_processes();
 public:
     ProcessCountWidget(const json& c);
@@ -294,7 +315,6 @@ public:
 class UptimeWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{10};
     std::string format_uptime(long seconds);
 public:
     UptimeWidget(const json& c);
@@ -305,7 +325,6 @@ public:
 class FanSpeedWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     std::string sensor_path_;
     int read_fan_speed();
 public:
@@ -317,7 +336,6 @@ public:
 class BatteryWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{5};
     std::string battery_path_;
     struct BatteryInfo {
         int percent = 0;
@@ -334,7 +352,6 @@ public:
 class NetworkInterfaceWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     std::string interface_;
     std::string display_mode_;  // "ip", "status", "packets", "errors"
     std::string read_interface_info();
@@ -347,7 +364,6 @@ public:
 class GpuUsageWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
     std::string gpu_type_;
     double read_nvidia_usage();
     double read_amd_usage();
@@ -360,7 +376,6 @@ public:
 class GpuMemoryWidget : public Widget {
 private:
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{2};
     std::string gpu_type_;
     std::string display_mode_;  // "used", "total", "percent"
     struct GpuMemInfo {
@@ -389,7 +404,6 @@ private:
     bool discovered_ = false;
     std::string display_mode_ = "inline";
     std::chrono::steady_clock::time_point last_tick_;
-    std::chrono::seconds interval_{1};
 
     static double read_temp_celsius(const std::string& path);
     static std::string read_file_trimmed(const std::string& path);

@@ -103,6 +103,10 @@ Layout::Layout(const json& config) : config_(config) {
     }
 }
 
+Layout::~Layout() {
+    stop_widget_workers();
+}
+
 void Layout::load_background() {
     background_ = cv::imread(background_path_);
     if (background_.empty()) {
@@ -116,16 +120,45 @@ void Layout::add_widget(std::unique_ptr<Widget> widget) {
 
 void Layout::refresh_widgets() {
     for (auto& widget : widgets_) {
-        widget->tick();
+        widget->tick_synchronized();
     }
+}
+
+void Layout::start_widget_workers() {
+    if (workers_started_) {
+        return;
+    }
+    for (auto& widget : widgets_) {
+        widget->start_worker();
+    }
+    workers_started_ = true;
+}
+
+void Layout::stop_widget_workers() {
+    if (!workers_started_) {
+        // Still ask each widget to stop in case a worker was started directly.
+        for (auto& widget : widgets_) {
+            if (widget) {
+                widget->stop_worker();
+            }
+        }
+        return;
+    }
+    for (auto& widget : widgets_) {
+        widget->stop_worker();
+    }
+    workers_started_ = false;
 }
 
 void Layout::warmup() {
     if (background_.empty()) {
         load_background();
     }
+    // Seed initial values on the calling thread, paint once, then let each
+    // dynamic widget tick on its own worker at its own interval.
     refresh_widgets();
     init_lcd_frame();
+    start_widget_workers();
 }
 
 cv::Mat Layout::build_lcd_background() const {
@@ -237,7 +270,11 @@ std::vector<uint8_t> Layout::render_jpeg() {
         load_background();
     }
 
-    refresh_widgets();
+    // Widget values are refreshed asynchronously by per-widget workers.
+    // The dashboard loop only composites whatever is currently published.
+    if (!workers_started_) {
+        refresh_widgets();
+    }
 
     if (!update_lcd_frame_incremental() && !last_jpeg_.empty()) {
         return last_jpeg_;

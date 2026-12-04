@@ -29,14 +29,17 @@ protected:
     std::string background_path_;
     cv::Mat background_;
     std::vector<std::unique_ptr<Widget>> widgets_;
+    bool workers_started_ = false;
 
 public:
     explicit Layout(const json& config);
-    virtual ~Layout() = default;
+    virtual ~Layout();
 
     virtual bool setup() = 0;
     void warmup();
     void refresh_widgets();
+    void start_widget_workers();
+    void stop_widget_workers();
     std::vector<uint8_t> render_jpeg();
     std::string render(const std::string& output_path);
 

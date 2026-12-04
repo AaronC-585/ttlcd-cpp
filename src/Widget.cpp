@@ -15,6 +15,7 @@
 #include <cmath>
 #include <set>
 #include <algorithm>
+#include <utility>
 
 namespace {
 
@@ -52,6 +53,63 @@ cv::Rect text_line_rect(int draw_x, int draw_y, const cv::Size& size, int baseli
                     size.height + baseline + pad * 2);
 }
 
+// Format bytes/sec with 1024-based units and short labels (B, KB, MB, GB).
+std::string format_network_rate(double bytes_per_sec) {
+    static constexpr const char* kUnits[] = {"B/s", "KB/s", "MB/s", "GB/s", "TB/s"};
+    double value = std::isfinite(bytes_per_sec) ? std::max(0.0, bytes_per_sec) : 0.0;
+    int unit_idx = 0;
+    while (value >= 1024.0 && unit_idx < 4) {
+        value /= 1024.0;
+        ++unit_idx;
+    }
+
+    std::ostringstream oss;
+    if (unit_idx == 0) {
+        oss << static_cast<long long>(std::llround(value)) << ' ' << kUnits[unit_idx];
+    } else if (unit_idx >= 2) {
+        // MB+ : one decimal keeps small rates readable (e.g. 1.5 MB/s)
+        oss << std::fixed << std::setprecision(1) << value << ' ' << kUnits[unit_idx];
+    } else if (value < 10.0) {
+        oss << std::fixed << std::setprecision(1) << value << ' ' << kUnits[unit_idx];
+    } else {
+        oss << std::fixed << std::setprecision(0) << value << ' ' << kUnits[unit_idx];
+    }
+    return oss.str();
+}
+
+// Severity colors (OpenCV BGR) — readable on cyan-on-black LCD.
+const cv::Scalar kSeverityGreen(80, 220, 0);   // bright green
+const cv::Scalar kSeverityAmber(0, 185, 255);  // amber / warm yellow
+const cv::Scalar kSeverityRed(50, 50, 255);    // bright red
+
+cv::Scalar severity_from_percent(double pct) {
+    if (pct < 60.0) return kSeverityGreen;
+    if (pct <= 85.0) return kSeverityAmber;
+    return kSeverityRed;
+}
+
+// Thresholds apply in the configured display unit (°F default, else °C).
+cv::Scalar severity_from_temp_celsius(double celsius) {
+    const double t = TempUnits::celsius_to_display(celsius);
+    if (TempUnits::use_fahrenheit()) {
+        if (t < 130.0) return kSeverityGreen;
+        if (t <= 170.0) return kSeverityAmber;
+        return kSeverityRed;
+    }
+    if (t < 55.0) return kSeverityGreen;
+    if (t <= 77.0) return kSeverityAmber;
+    return kSeverityRed;
+}
+
+// Network rate magnitude (bytes/sec, 1024-based).
+cv::Scalar severity_from_network_bps(double bytes_per_sec) {
+    const double bps = std::isfinite(bytes_per_sec) ? std::max(0.0, bytes_per_sec) : 0.0;
+    constexpr double kOneMBps = 1024.0 * 1024.0;
+    if (bps < 1.0 * kOneMBps) return kSeverityGreen;   // < 1 MB/s
+    if (bps <= 40.0 * kOneMBps) return kSeverityAmber;  // 1–40 MB/s
+    return kSeverityRed;                                 // > 40 MB/s
+}
+
 }  // namespace
 
 Widget::Widget(const json& config) : config_(config) {
@@ -61,25 +119,88 @@ Widget::Widget(const json& config) : config_(config) {
             auto arr = config["font_color"];
             font_color_ = cv::Scalar(arr[2], arr[1], arr[0]);
         }
+        if (config.contains("interval_sec")) {
+            const int sec = std::max(1, config["interval_sec"].get<int>());
+            interval_ = std::chrono::seconds(sec);
+        }
     } catch (const std::exception& e) {
         std::cerr << "Widget config error: " << e.what() << " — using defaults\n";
     }
 }
 
-bool Widget::needs_redraw() const {
-    return !drawn_once_ || value_ != displayed_value_;
+Widget::~Widget() {
+    stop_worker();
 }
 
-void Widget::mark_drawn() {
+void Widget::start_worker() {
+    if (!wants_worker() || worker_running_.load()) {
+        return;
+    }
+    worker_running_ = true;
+    worker_ = std::thread([this]() { worker_loop(); });
+}
+
+void Widget::stop_worker() {
+    if (!worker_running_.exchange(false)) {
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        return;
+    }
+    worker_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+void Widget::worker_loop() {
+    while (worker_running_.load()) {
+        tick_synchronized();
+
+        std::unique_lock<std::mutex> wait_lock(worker_wait_mutex_);
+        worker_cv_.wait_for(wait_lock, interval_, [this]() {
+            return !worker_running_.load();
+        });
+    }
+}
+
+void Widget::tick_synchronized() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    try {
+        tick();
+    } catch (const std::exception& e) {
+        std::cerr << "Widget tick error: " << e.what() << "\n";
+    } catch (...) {
+        std::cerr << "Widget tick error: unknown exception\n";
+    }
+}
+
+bool Widget::needs_redraw() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return !drawn_once_ || value_ != displayed_value_ ||
+           font_color_ != displayed_font_color_ ||
+           line_colors_ != displayed_line_colors_;
+}
+
+void Widget::mark_drawn_unlocked() {
     displayed_value_ = value_;
+    displayed_font_color_ = font_color_;
+    displayed_line_colors_ = line_colors_;
     drawn_once_ = true;
 }
 
+void Widget::mark_drawn() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    mark_drawn_unlocked();
+}
+
 cv::Rect Widget::dirty_rect(Layout* layout) const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     return dirty_rect_for(layout, value_);
 }
 
 cv::Rect Widget::patch_rect(Layout* layout) const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     cv::Rect region = dirty_rect_for(layout, displayed_value_);
     region |= dirty_rect_for(layout, value_);
     return region;
@@ -115,7 +236,7 @@ cv::Rect Widget::dirty_rect_for(Layout* layout, const std::string& text) const {
 }
 
 void Widget::draw(cv::Mat& image, Layout* layout) {
-    tick();
+    std::lock_guard<std::mutex> lock(state_mutex_);
 
     const int draw_x = layout ? layout->scale_design_x(x_) : x_;
     const int draw_y = layout ? layout->scale_design_y(y_) : y_;
@@ -131,13 +252,15 @@ void Widget::draw(cv::Mat& image, Layout* layout) {
         try {
             for (size_t i = 0; i < lines.size(); ++i) {
                 const int line_y = draw_y + static_cast<int>(i) * line_stride;
+                const cv::Scalar& color =
+                    (i < line_colors_.size()) ? line_colors_[i] : font_color_;
                 if (layout && !layout->get_ft2().empty()) {
                     layout->get_ft2()->putText(image, lines[i], cv::Point(draw_x, line_y), draw_font_size,
-                                               font_color_, -1, cv::LINE_AA, true);
+                                               color, -1, cv::LINE_AA, true);
                 } else {
                     cv::putText(image, lines[i], cv::Point(draw_x, line_y + draw_font_size),
                                 cv::FONT_HERSHEY_SIMPLEX, hershey_scale,
-                                font_color_, 1, cv::LINE_AA);
+                                color, 1, cv::LINE_AA);
                 }
             }
         } catch (const std::exception& e) {
@@ -186,13 +309,18 @@ void Widget::draw(cv::Mat& image, Layout* layout) {
             std::cerr << "Bar drawing failed: " << e.what() << "\n";
         }
     }
+
+    // Snapshot drawn state under the same lock so a concurrent tick cannot
+    // mark a newer value as displayed before it was painted.
+    mark_drawn_unlocked();
 }
 
 // DateWidget
 void DateWidget::tick() {
     try {
         auto t = std::time(nullptr);
-        auto tm = *std::localtime(&t);
+        std::tm tm{};
+        localtime_r(&t, &tm);
         std::ostringstream oss;
         oss << std::put_time(&tm, "%Y-%m-%d");
         value_ = oss.str();
@@ -205,7 +333,8 @@ void DateWidget::tick() {
 void TimeWidget::tick() {
     try {
         auto t = std::time(nullptr);
-        auto tm = *std::localtime(&t);
+        std::tm tm{};
+        localtime_r(&t, &tm);
         std::ostringstream oss;
         oss << std::put_time(&tm, "%H:%M:%S");
         value_ = oss.str();
@@ -280,6 +409,8 @@ void CpuUtilizationWidget::tick() {
             prev_ = curr;
             initialized_ = true;
             value_ = show_percent_ ? "CPU 0%" : "0";
+            font_color_ = severity_from_percent(0.0);
+            line_colors_.clear();
             last_tick_ = now;
             return;
         }
@@ -289,11 +420,15 @@ void CpuUtilizationWidget::tick() {
         double util = total_d ? 100.0 * (total_d - idle_d) / total_d : 0.0;
         const auto pct = std::to_string(static_cast<int>(util));
         value_ = show_percent_ ? "CPU " + pct + "%" : pct;
+        font_color_ = severity_from_percent(util);
+        line_colors_.clear();
 
         prev_ = curr;
     } catch (const std::exception& e) {
         std::cerr << "CPU tick error: " << e.what() << "\n";
         value_ = "CPU ERR";
+        font_color_ = kSeverityRed;
+        line_colors_.clear();
     }
 
     last_tick_ = now;
@@ -321,9 +456,13 @@ void RamUtilizationBarWidget::tick() {
         double used_percent = total ? 100.0 * (total - available) / total : 0.0;
         const auto pct = std::to_string(static_cast<int>(used_percent));
         value_ = show_percent_ ? "RAM " + pct + "%" : pct;
+        font_color_ = severity_from_percent(used_percent);
+        line_colors_.clear();
     } catch (const std::exception& e) {
         std::cerr << "RAM tick error: " << e.what() << "\n";
         value_ = "RAM ERR";
+        font_color_ = kSeverityRed;
+        line_colors_.clear();
     }
 
     last_tick_ = now;
@@ -371,23 +510,30 @@ void NetworkSpeedWidget::tick() {
         if (!initialized_) {
             prev_ = curr;
             initialized_ = true;
-            value_ = "↑ 0 KB/s\n↓ 0 KB/s";
+            value_ = "↑ 0 B/s\n↓ 0 B/s";
+            const cv::Scalar idle = severity_from_network_bps(0.0);
+            font_color_ = idle;
+            line_colors_ = {idle, idle};
             last_tick_ = now;
             return;
         }
 
-        double tx_kbs = (curr.tx - prev_.tx) / diff_sec / 1024.0;
-        double rx_kbs = (curr.rx - prev_.rx) / diff_sec / 1024.0;
+        const double safe_sec = std::max(diff_sec, 1e-6);
+        const double tx_bps = static_cast<double>(curr.tx - prev_.tx) / safe_sec;
+        const double rx_bps = static_cast<double>(curr.rx - prev_.rx) / safe_sec;
 
-        std::ostringstream oss;
-        oss << "↑ " << std::fixed << std::setprecision(1) << tx_kbs << " KB/s\n"
-            << "↓ " << rx_kbs << " KB/s";
-        value_ = oss.str();
+        value_ = "↑ " + format_network_rate(tx_bps) + "\n↓ " + format_network_rate(rx_bps);
+        const cv::Scalar tx_color = severity_from_network_bps(tx_bps);
+        const cv::Scalar rx_color = severity_from_network_bps(rx_bps);
+        font_color_ = tx_color;
+        line_colors_ = {tx_color, rx_color};
 
         prev_ = curr;
     } catch (const std::exception& e) {
         std::cerr << "Network tick error: " << e.what() << "\n";
         value_ = "NET ERR";
+        font_color_ = kSeverityRed;
+        line_colors_.clear();
     }
 
     last_tick_ = now;
@@ -407,7 +553,8 @@ DynamicTextWidget::DynamicTextWidget(const json& config)
 std::string DynamicTextWidget::get_current_time() {
     try {
         auto t = std::time(nullptr);
-        auto tm = *std::localtime(&t);
+        std::tm tm{};
+        localtime_r(&t, &tm);
         std::ostringstream oss;
         oss << std::put_time(&tm, "%H:%M:%S");
         return oss.str();
@@ -496,6 +643,8 @@ void LineWidget::tick() {
 }
 
 void LineWidget::draw(cv::Mat& image, Layout* layout) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+
     const int x1 = layout ? layout->scale_design_x(x_) : x_;
     const int y1 = layout ? layout->scale_design_y(y_) : y_;
     const int x2 = layout ? layout->scale_design_x(x2_) : x2_;
@@ -507,6 +656,8 @@ void LineWidget::draw(cv::Mat& image, Layout* layout) {
     } catch (const std::exception& e) {
         std::cerr << "LineWidget draw error: " << e.what() << "\n";
     }
+
+    mark_drawn_unlocked();
 }
 
 // ============================================================================
@@ -650,6 +801,8 @@ void AllTempSensorsWidget::tick() {
 
         if (sensors_.empty()) {
             value_ = "No temp sensors";
+            font_color_ = kSeverityAmber;
+            line_colors_.clear();
         } else {
             double min_c = std::numeric_limits<double>::quiet_NaN();
             double max_c = std::numeric_limits<double>::quiet_NaN();
@@ -662,15 +815,27 @@ void AllTempSensorsWidget::tick() {
 
             if (std::isnan(min_c) || std::isnan(max_c)) {
                 value_ = "N/A";
+                font_color_ = kSeverityAmber;
+                line_colors_.clear();
             } else if (display_mode_ == "fraction") {
+                // Fraction layout is max on top, min on bottom — color each line.
                 value_ = format_fraction(min_c, max_c);
+                const cv::Scalar max_color = severity_from_temp_celsius(max_c);
+                const cv::Scalar min_color = severity_from_temp_celsius(min_c);
+                font_color_ = max_color;
+                line_colors_ = {max_color, min_color};
             } else {
                 value_ = format_summary(min_c, max_c);
+                // Single-line summary: severity from hottest reading.
+                font_color_ = severity_from_temp_celsius(max_c);
+                line_colors_.clear();
             }
         }
     } catch (const std::exception& e) {
         std::cerr << "AllTempSensors tick error: " << e.what() << "\n";
         value_ = "TEMP ERR";
+        font_color_ = kSeverityRed;
+        line_colors_.clear();
     }
 
     last_tick_ = now;
@@ -686,7 +851,9 @@ void AllTempSensorsWidget::draw(cv::Mat& image, Layout* layout) {
 
 // CpuTempWidget
 CpuTempWidget::CpuTempWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     sensor_path_ = config.value("sensor_path", "/sys/class/thermal/thermal_zone0/temp");
 }
 
@@ -739,7 +906,9 @@ void CpuTempWidget::tick() {
 
 // GpuTempWidget
 GpuTempWidget::GpuTempWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     gpu_type_ = config.value("gpu_type", "nvidia");
 }
 
@@ -809,7 +978,9 @@ void GpuTempWidget::tick() {
 
 // DiskUsageWidget
 DiskUsageWidget::DiskUsageWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(5);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     mount_point_ = config.value("mount_point", "/");
 }
 
@@ -1039,7 +1210,9 @@ void CpuFreqWidget::tick() {
 
 // MemoryDetailsWidget
 MemoryDetailsWidget::MemoryDetailsWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     display_mode_ = config.value("display_mode", "used");
 }
 
@@ -1107,7 +1280,10 @@ void MemoryDetailsWidget::tick() {
 
 // SwapUsageWidget
 SwapUsageWidget::SwapUsageWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {}
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
+}
 
 void SwapUsageWidget::tick() {
     auto now = std::chrono::steady_clock::now();
@@ -1149,7 +1325,10 @@ void SwapUsageWidget::tick() {
 
 // ProcessCountWidget
 ProcessCountWidget::ProcessCountWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {}
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
+}
 
 int ProcessCountWidget::count_processes() {
     try {
@@ -1189,7 +1368,10 @@ void ProcessCountWidget::tick() {
 
 // UptimeWidget
 UptimeWidget::UptimeWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {}
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(10);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
+}
 
 std::string UptimeWidget::format_uptime(long seconds) {
     long days = seconds / 86400;
@@ -1227,7 +1409,9 @@ void UptimeWidget::tick() {
 
 // FanSpeedWidget
 FanSpeedWidget::FanSpeedWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     sensor_path_ = config.value("sensor_path", "/sys/class/hwmon/hwmon0/fan1_input");
 }
 
@@ -1264,7 +1448,9 @@ void FanSpeedWidget::tick() {
 
 // BatteryWidget
 BatteryWidget::BatteryWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(5);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     battery_path_ = config.value("battery_path", "/sys/class/power_supply/BAT0");
 }
 
@@ -1304,7 +1490,9 @@ void BatteryWidget::tick() {
 
 // NetworkInterfaceWidget
 NetworkInterfaceWidget::NetworkInterfaceWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     interface_ = config.value("interface", "eth0");
     display_mode_ = config.value("display_mode", "status");
 }
@@ -1422,7 +1610,9 @@ void GpuUsageWidget::tick() {
 
 // GpuMemoryWidget
 GpuMemoryWidget::GpuMemoryWidget(const json& config)
-    : Widget(config), last_tick_(std::chrono::steady_clock::now() - interval_) {
+    : Widget(config), last_tick_{} {
+    if (!config.contains("interval_sec")) interval_ = std::chrono::seconds(2);
+    last_tick_ = std::chrono::steady_clock::now() - interval_;
     gpu_type_ = config.value("gpu_type", "nvidia");
     display_mode_ = config.value("display_mode", "percent");
 }
